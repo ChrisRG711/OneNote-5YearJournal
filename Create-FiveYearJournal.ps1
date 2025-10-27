@@ -1,4 +1,4 @@
- param(
+  param(
   [string]$NotebookName = "Five-Year Journal (2025–2029)",
   [ValidateSet("clean","christian")]
   [string[]]$Variant = @("clean","christian"),
@@ -6,19 +6,96 @@
   [int]$Years = 5
 )
 
-# --- Helpers ---
+# =============================
+# Auth + Resiliency Helpers
+# =============================
+
+function Ensure-Graph {
+  # Verify we have a usable Graph context; reconnect if needed.
+  try {
+    if (-not (Get-MgContext)) { throw "No MgGraph context." }
+    Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/me`?$select=id" | Out-Null
+  } catch {
+    Write-Host "Reconnecting to Microsoft Graph..."
+    Connect-MgGraph -Scopes "Notes.ReadWrite.All" | Out-Null
+    # Verify the token works after connect:
+    Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/me`?$select=id" | Out-Null
+  }
+}
+
+function Invoke-GraphWithRetry {
+  param(
+    [Parameter(Mandatory)] [ScriptBlock] $Operation,
+    [int] $MaxAttempts = 6
+  )
+  $attempt = 0
+  $delayMs = 500
+  while ($true) {
+    $attempt++
+    try {
+      return & $Operation
+    } catch {
+      $msg = $_.Exception.Message
+      $status = $null
+      try { $status = $_.Exception.Response.StatusCode.value__ } catch {}
+
+      # Handle common failure modes
+      if ($status -in 401,403 -or $msg -match '401|403|Access token|Not Authorized|authentication') {
+        Ensure-Graph
+      } elseif ($status -eq 429 -or $msg -match '429|Too Many Requests') {
+        $retryAfter = 0
+        try {
+          if ($_.Exception.Response -and $_.Exception.Response.Headers['Retry-After']) {
+            [int]::TryParse($_.Exception.Response.Headers['Retry-After'], [ref]$retryAfter) | Out-Null
+          }
+        } catch {}
+        if ($retryAfter -gt 0) { Start-Sleep -Seconds $retryAfter }
+      } elseif ($status -ge 500 -or $msg -match '5\d\d') {
+        # transient Graph hiccup -> backoff below
+      } else {
+        throw
+      }
+
+      if ($attempt -ge $MaxAttempts) {
+        throw "Graph operation failed after $MaxAttempts attempts. Last error: $msg"
+      }
+      Start-Sleep -Milliseconds $delayMs
+      $delayMs = [Math]::Min($delayMs * 2, 8000)  # cap ~8s
+    }
+  }
+}
+
+# =============================
+# OneNote Helpers
+# =============================
+
 function New-Notebook {
   param($Name)
-  $nb = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/me/onenote/notebooks" -Body (@{ displayName = $Name } | ConvertTo-Json)
-  $nb.id
+  Ensure-Graph
+  $nb = Invoke-GraphWithRetry {
+    Invoke-MgGraphRequest -Method POST `
+      -Uri "https://graph.microsoft.com/v1.0/me/onenote/notebooks" `
+      -Body (@{ displayName = $Name } | ConvertTo-Json)
+  }
+  if (-not $nb -or -not $nb.id) { throw "Failed to create notebook '$Name'." }
+  return $nb.id
 }
+
 function New-Section {
   param($NotebookId,$Name)
-  $sec = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/me/onenote/notebooks/$NotebookId/sections" -Body (@{ displayName = $Name } | ConvertTo-Json)
-  $sec.id
+  if (-not $NotebookId) { throw "New-Section: NotebookId is null/empty." }
+  $sec = Invoke-GraphWithRetry {
+    Invoke-MgGraphRequest -Method POST `
+      -Uri "https://graph.microsoft.com/v1.0/me/onenote/notebooks/$NotebookId/sections" `
+      -Body (@{ displayName = $Name } | ConvertTo-Json)
+  }
+  if (-not $sec -or -not $sec.id) { throw "Failed to create section '$Name'." }
+  return $sec.id
 }
+
 function New-DayPage {
   param($SectionId,$Html)
+  if (-not $SectionId) { throw "New-DayPage: SectionId is null/empty." }
   $boundary = [guid]::NewGuid().ToString()
   $body = @"
 --$boundary
@@ -28,11 +105,18 @@ Content-Type: text/html
 $Html
 --$boundary--
 "@
-  Invoke-MgGraphRequest -Method POST `
-    -Uri "https://graph.microsoft.com/v1.0/me/onenote/sections/$SectionId/pages" `
-    -ContentType "multipart/form-data; boundary=$boundary" `
-    -Body $body | Out-Null
+  Invoke-GraphWithRetry {
+    Invoke-MgGraphRequest -Method POST `
+      -Uri "https://graph.microsoft.com/v1.0/me/onenote/sections/$SectionId/pages" `
+      -ContentType "multipart/form-data; boundary=$boundary" `
+      -Body $body
+  } | Out-Null
 }
+
+# =============================
+# Content + HTML Generators
+# =============================
+
 $HEAVY = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 $monthNames = @("January","February","March","April","May","June","July","August","September","October","November","December")
 $daysInMonth = @{ 1=31; 2=29; 3=31; 4=30; 5=31; 6=30; 7=31; 8=31; 9=30; 10=31; 11=30; 12=31 } # include leap Feb (2028)
@@ -173,17 +257,29 @@ $(
 "@
 }
 
-# --- Create notebook + sections + pages ---
+# =============================
+# Run
+# =============================
+
+# Ensure we have a valid session before starting long create loops
+Ensure-Graph
+
 $nbId = New-Notebook -Name $NotebookName
 Write-Host "Notebook created: $NotebookName ($nbId)"
 
 for ($m=1; $m -le 12; $m++) {
-  $secId = New-Section -NotebookId $nbId -Name $monthNames[$m-1]
-  Write-Host " Section: $($monthNames[$m-1])"
+  $monthName = $monthNames[$m-1]
+  try {
+    $secId = New-Section -NotebookId $nbId -Name $monthName
+  } catch {
+    Write-Host "Failed to create section '$monthName': $($_.Exception.Message)"
+    break  # bail out; prevents null-ID cascades
+  }
+  Write-Host " Section: $monthName"
 
   $days = $daysInMonth[$m]
   for ($d=1; $d -le $days; $d++) {
-    $title = "$($monthNames[$m-1]) $d"
+    $title = "$monthName $d"
     # Scripture: January has verses; others placeholder
     if ($m -eq 1) {
       $v = $JanuaryVerses[$d-1]; $t = $v.t; $r = $v.r
@@ -191,18 +287,24 @@ for ($m=1; $m -le 12; $m++) {
       $t = "$title — SCRIPTURE (KJV) GOES HERE"; $r = "—"
     }
 
-    if ($Variant -contains "clean") {
-      $html = MakeHtml-Clean $title $t $r $StartYear $Years
-      New-DayPage -SectionId $secId -Html $html
-      Start-Sleep -Milliseconds 150
+    try {
+      if ($Variant -contains "clean") {
+        $html = MakeHtml-Clean $title $t $r $StartYear $Years
+        New-DayPage -SectionId $secId -Html $html
+        Start-Sleep -Milliseconds 150
+      }
+      if ($Variant -contains "christian") {
+        $htmlC = MakeHtml-Christian "$title — Devotional" $t $r $StartYear $Years
+        New-DayPage -SectionId $secId -Html $htmlC
+        Start-Sleep -Milliseconds 150
+      }
+      Write-Host "  $title pages created"
+    } catch {
+      Write-Host "  $title failed: $($_.Exception.Message)"
+      # continue to next day; New-DayPage already retries and reauths
     }
-    if ($Variant -contains "christian") {
-      $htmlC = MakeHtml-Christian "$title — Devotional" $t $r $StartYear $Years
-      New-DayPage -SectionId $secId -Html $htmlC
-      Start-Sleep -Milliseconds 150
-    }
-    Write-Host "  $title pages created"
   }
 }
+
 Write-Host "All done. Open OneNote and sync."
  
